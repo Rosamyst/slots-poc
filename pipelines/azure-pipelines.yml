@@ -1,0 +1,157 @@
+# Build once -> deploy to STAGING slot -> smoke test -> approval -> SWAP -> verify -> auto-rollback on failure
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include: [app/*, pipelines/*, scripts/*]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  azureServiceConnection: 'sc-slots-poc'          # ARM service connection (Contributor on the RG)
+  resourceGroup: 'rg-slotspoc-xxxxx'              # terraform output resource_group_name
+  webAppName: 'app-slotspoc-web-xxxxx'            # terraform output web_app_name
+  functionAppName: 'func-slotspoc-xxxxx'          # terraform output function_app_name
+  slotName: 'staging'
+
+stages:
+# ------------------------------------------------------------------ BUILD
+- stage: Build
+  jobs:
+  - job: Build
+    steps:
+    - pwsh: |
+        $v = @{
+          version = "$(Build.BuildNumber)"
+          commit  = "$(Build.SourceVersion)"
+          builtAt = (Get-Date).ToUniversalTime().ToString("o")
+        } | ConvertTo-Json
+        $v | Out-File app/webapp/version.json -Encoding utf8
+        $v | Out-File app/funcapp/version.json -Encoding utf8
+      displayName: Stamp build version
+
+    - task: NodeTool@0
+      inputs:
+        versionSpec: '20.x'
+
+    - script: npm install --omit=dev
+      workingDirectory: app/funcapp
+      displayName: Install function dependencies
+
+    - task: ArchiveFiles@2
+      displayName: Zip web app
+      inputs:
+        rootFolderOrFile: app/webapp
+        includeRootFolder: false
+        archiveType: zip
+        archiveFile: $(Build.ArtifactStagingDirectory)/webapp.zip
+
+    - task: ArchiveFiles@2
+      displayName: Zip function app
+      inputs:
+        rootFolderOrFile: app/funcapp
+        includeRootFolder: false
+        archiveType: zip
+        archiveFile: $(Build.ArtifactStagingDirectory)/funcapp.zip
+
+    - publish: $(Build.ArtifactStagingDirectory)
+      artifact: drop
+
+# ------------------------------------------------------------------ DEPLOY TO STAGING SLOT
+- stage: DeployStaging
+  dependsOn: Build
+  jobs:
+  - deployment: Deploy
+    environment: poc-staging
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureWebApp@1
+            displayName: Deploy web app -> staging slot
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              appType: webAppLinux
+              appName: $(webAppName)
+              deployToSlotOrASE: true
+              resourceGroupName: $(resourceGroup)
+              slotName: $(slotName)
+              package: $(Pipeline.Workspace)/drop/webapp.zip
+
+          - task: AzureFunctionApp@2
+            displayName: Deploy function app -> staging slot
+            inputs:
+              connectedServiceNameARM: $(azureServiceConnection)
+              appType: functionAppLinux
+              appName: $(functionAppName)
+              deployToSlotOrASE: true
+              resourceGroupName: $(resourceGroup)
+              slotName: $(slotName)
+              package: $(Pipeline.Workspace)/drop/funcapp.zip
+
+  - job: SmokeTest
+    dependsOn: Deploy
+    steps:
+    - checkout: self
+    - task: AzureCLI@2
+      displayName: Smoke test staging slot (must be running THIS build)
+      inputs:
+        azureSubscription: $(azureServiceConnection)
+        scriptType: pwsh
+        scriptLocation: inlineScript
+        inlineScript: |
+          $web  = az webapp show -g $(resourceGroup) -n $(webAppName) --slot $(slotName) --query defaultHostName -o tsv
+          $func = az functionapp show -g $(resourceGroup) -n $(functionAppName) --slot $(slotName) --query defaultHostName -o tsv
+          ./scripts/smoke-test.ps1 -Url "https://$web/"          -ExpectedVersion "$(Build.BuildNumber)"
+          ./scripts/smoke-test.ps1 -Url "https://$func/api/info" -ExpectedVersion "$(Build.BuildNumber)"
+
+# ------------------------------------------------------------------ SWAP (manual approval on the poc-production environment)
+- stage: Swap
+  dependsOn: DeployStaging
+  jobs:
+  - deployment: SwapToProduction
+    environment: poc-production          # add an Approval check on this environment in Azure DevOps
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureCLI@2
+            displayName: Swap staging <-> production
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: pwsh
+              scriptLocation: inlineScript
+              inlineScript: |
+                az webapp deployment slot swap -g $(resourceGroup) -n $(webAppName) --slot $(slotName) --target-slot production
+                az functionapp deployment slot swap -g $(resourceGroup) -n $(functionAppName) --slot $(slotName) --target-slot production
+
+  - job: VerifyProduction
+    dependsOn: SwapToProduction
+    steps:
+    - checkout: self
+    - task: AzureCLI@2
+      displayName: Verify production is serving the new build
+      inputs:
+        azureSubscription: $(azureServiceConnection)
+        scriptType: pwsh
+        scriptLocation: inlineScript
+        inlineScript: |
+          $web  = az webapp show -g $(resourceGroup) -n $(webAppName) --query defaultHostName -o tsv
+          $func = az functionapp show -g $(resourceGroup) -n $(functionAppName) --query defaultHostName -o tsv
+          ./scripts/smoke-test.ps1 -Url "https://$web/"          -ExpectedVersion "$(Build.BuildNumber)"
+          ./scripts/smoke-test.ps1 -Url "https://$func/api/info" -ExpectedVersion "$(Build.BuildNumber)"
+
+  - job: Rollback
+    dependsOn: VerifyProduction
+    condition: failed()                  # a second swap puts the previous build back in production
+    steps:
+    - task: AzureCLI@2
+      displayName: ROLLBACK - swap back
+      inputs:
+        azureSubscription: $(azureServiceConnection)
+        scriptType: pwsh
+        scriptLocation: inlineScript
+        inlineScript: |
+          az webapp deployment slot swap -g $(resourceGroup) -n $(webAppName) --slot $(slotName) --target-slot production
+          az functionapp deployment slot swap -g $(resourceGroup) -n $(functionAppName) --slot $(slotName) --target-slot production
